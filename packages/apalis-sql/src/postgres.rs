@@ -371,6 +371,41 @@ impl<T, C: Codec> PostgresStorage<T, C> {
     }
 }
 
+impl<T, C: Codec> PostgresStorage<T, C>
+where
+    T: Serialize + DeserializeOwned + Send + 'static + Unpin + Sync,
+    C: Codec<Compact = Value> + Send + 'static,
+    C::Error: Send + std::error::Error + Sync + 'static,
+{
+    /// Insert multiple jobs in a single transaction
+    pub async fn push_many(
+        &mut self,
+        reqs: &[Request<T, SqlContext>],
+    ) -> Result<Vec<Parts<SqlContext>>, sqlx::Error>
+    where
+        T: Serialize,
+    {
+        let mut tx = self.pool.begin().await?;
+        let query = "INSERT INTO apalis.jobs VALUES ($1, $2, $3, 'Pending', 0, $4, NOW() , NULL, NULL, NULL, NULL, $5)";
+        let job_type = self.config.namespace.clone();
+        let mut results = Vec::with_capacity(reqs.len());
+        for req in reqs {
+            let args = C::encode(&req.args)
+                .map_err(|e| sqlx::Error::Io(io::Error::new(io::ErrorKind::InvalidData, e)))?;
+            sqlx::query(query)
+                .bind(args)
+                .bind(req.parts.task_id.to_string())
+                .bind(&job_type)
+                .bind(req.parts.context.max_attempts())
+                .bind(req.parts.context.priority())
+                .execute(&mut *tx)
+                .await?;
+            results.push(req.parts.clone());
+        }
+        tx.commit().await?;
+        Ok(results)
+    }
+}
 /// A listener that listens to Postgres notifications
 #[derive(Debug)]
 pub struct PgListen {
